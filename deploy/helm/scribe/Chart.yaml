@@ -2,5 +2,5 @@ apiVersion: v2
 name: scribe
 description: Hyper-optimized Zen 5 Rust speech-to-text API service (Parakeet TDT 0.6B v3)
 type: application
-version: 0.1.0
-appVersion: "v0.1.0"
+version: 0.2.0
+appVersion: "v0.2.0"

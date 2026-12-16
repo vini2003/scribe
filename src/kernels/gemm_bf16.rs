@@ -11,15 +11,50 @@ pub fn quantize_f32_to_bf16(src: &[f32], dst: &mut [u16]) {
     debug_assert_eq!(src.len(), dst.len());
     #[cfg(target_arch = "x86_64")]
     {
+        if is_x86_feature_detected!("avx512bf16") && is_x86_feature_detected!("avx512f") {
+            unsafe { f32_to_bf16_avx512_bf16(src, dst) };
+            return;
+        }
         if is_x86_feature_detected!("avx512bw") && is_x86_feature_detected!("avx512f") {
             unsafe { f32_to_bf16_avx512(src, dst) };
             return;
         }
     }
     for (s, d) in src.iter().zip(dst.iter_mut()) {
-        let u = s.to_bits();
-        let rb = 0x7FFFu32 + ((u >> 16) & 1);
-        *d = ((u.wrapping_add(rb)) >> 16) as u16;
+        *d = scalar_f32_to_bf16(*s);
+    }
+}
+
+#[inline]
+fn scalar_f32_to_bf16(v: f32) -> u16 {
+    let u = v.to_bits();
+    let rb = 0x7FFFu32 + ((u >> 16) & 1);
+    ((u.wrapping_add(rb)) >> 16) as u16
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512bf16")]
+unsafe fn f32_to_bf16_avx512_bf16(src: &[f32], dst: &mut [u16]) {
+    let n = src.len();
+    let mut i = 0usize;
+    let sp = src.as_ptr();
+    let dp = dst.as_mut_ptr();
+
+    while i + 32 <= n {
+        let lo = _mm512_loadu_ps(sp.add(i));
+        let hi = _mm512_loadu_ps(sp.add(i + 16));
+        let packed: __m512i = std::mem::transmute(_mm512_cvtne2ps_pbh(hi, lo));
+        _mm512_storeu_si512(dp.add(i) as *mut __m512i, packed);
+        i += 32;
+    }
+    while i + 16 <= n {
+        let v = _mm512_loadu_ps(sp.add(i));
+        let packed: __m256i = std::mem::transmute(_mm512_cvtneps_pbh(v));
+        _mm256_storeu_si256(dp.add(i) as *mut __m256i, packed);
+        i += 16;
+    }
+    while i < n {
+        *dp.add(i) = scalar_f32_to_bf16(*sp.add(i));
+        i += 1;
     }
 }
 
@@ -320,6 +355,24 @@ unsafe fn micro_bf16<const MR: usize>(
             _mm512_storeu_ps(dst.add(16), acc[r][1]);
             _mm512_storeu_ps(dst.add(32), acc[r][2]);
             _mm512_storeu_ps(dst.add(48), acc[r][3]);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_cvtne2ps_pbh_matches_scalar() {
+        let src: Vec<f32> = (0..83)
+            .map(|i| ((i as f32) - 41.5) * 0.13729 - (i % 7) as f32 * 1.11)
+            .collect();
+        let mut dst = vec![0u16; src.len()];
+        quantize_f32_to_bf16(&src, &mut dst);
+        for (idx, (&s, &got)) in src.iter().zip(dst.iter()).enumerate() {
+            let want = scalar_f32_to_bf16(s);
+            assert_eq!(got, want, "mismatch at index {idx} for {s}");
         }
     }
 }

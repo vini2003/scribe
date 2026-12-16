@@ -23,23 +23,25 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{stream, SinkExt, StreamExt, TryStreamExt};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 
 use scribe::affinity::{discover_ccds, select_ccd, CcdTopology};
 use scribe::arena::InferenceArena;
-use scribe::model::{ParakeetEngine, TranscriptionResult};
+use scribe::audio::{decode_audio_bytes, pcm16le_to_f32, TARGET_SAMPLE_RATE};
+use scribe::model::{
+    split_audio_chunks_balanced, ParakeetEngine, TranscribeStats, TranscriptionResult,
+    CHUNK_SAMPLES, SINGLE_CHUNK_MAX,
+};
 use scribe::pool::CcdPool;
 use scribe::weights::ZenWeights;
 
-enum JobPayload {
-    Encoded { bytes: Vec<u8>, ext: Option<String> },
-    Pcm16k(Vec<f32>),
-}
-
 struct Job {
-    payload: JobPayload,
+    pcm: Arc<Vec<f32>>,
+    start: usize,
+    end: usize,
+    offset_ms: u64,
     reply: oneshot::Sender<Result<TranscriptionResult>>,
 }
 
@@ -85,14 +87,13 @@ fn spawn_ccd_worker(
                     guard.blocking_recv()
                 };
                 let Some(job) = job_opt else { break };
-                let res = match job.payload {
-                    JobPayload::Encoded { bytes, ext } => {
-                        engine.transcribe_bytes(&bytes, ext.as_deref(), &mut arena, &pool, false)
-                    }
-                    JobPayload::Pcm16k(pcm) => {
-                        engine.transcribe_samples(&pcm, &mut arena, &pool, false)
-                    }
-                };
+                let res = engine.transcribe_chunk_samples(
+                    &job.pcm[job.start..job.end],
+                    job.offset_ms,
+                    &mut arena,
+                    &pool,
+                    false,
+                );
                 let _ = job.reply.send(res);
             }
         })
@@ -128,15 +129,44 @@ async fn require_bearer_auth(
     }
 }
 
-async fn dispatch_job(
-    state: &Arc<AppState>,
-    payload: JobPayload,
+fn empty_transcription_result(decode_ms: f64) -> TranscriptionResult {
+    TranscriptionResult {
+        text: String::new(),
+        words: Vec::new(),
+        duration_secs: 0.0,
+        stats: TranscribeStats {
+            audio_secs: 0.0,
+            decode_ms,
+            mel_ms: 0.0,
+            subsampling_ms: 0.0,
+            encoder_ms: 0.0,
+            tdt_ms: 0.0,
+            total_ms: decode_ms,
+            rtfx: 0.0,
+            enc_ffn_ms: 0.0,
+            enc_attn_gemm_ms: 0.0,
+            enc_attn_flash_ms: 0.0,
+            enc_conv_ms: 0.0,
+            enc_norm_quant_ms: 0.0,
+        },
+    }
+}
+
+async fn submit_chunk_job(
+    state: Arc<AppState>,
+    pcm: Arc<Vec<f32>>,
+    start: usize,
+    end: usize,
 ) -> Result<TranscriptionResult, (StatusCode, String)> {
+    let offset_ms = ((start as f64 / TARGET_SAMPLE_RATE as f64) * 1000.0) as u64;
     let (reply_tx, reply_rx) = oneshot::channel();
     state
         .tx
         .send(Job {
-            payload,
+            pcm,
+            start,
+            end,
+            offset_ms,
             reply: reply_tx,
         })
         .await
@@ -147,7 +177,7 @@ async fn dispatch_job(
             )
         })?;
 
-    let res = reply_rx
+    reply_rx
         .await
         .map_err(|_| {
             (
@@ -155,7 +185,99 @@ async fn dispatch_job(
                 "worker dropped request".to_string(),
             )
         })?
-        .map_err(|e| (StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("{e:#}")))
+}
+
+async fn dispatch_pcm(
+    state: &Arc<AppState>,
+    pcm: Vec<f32>,
+    decode_ms: f64,
+) -> Result<TranscriptionResult, (StatusCode, String)> {
+    if pcm.is_empty() {
+        state.total_requests.fetch_add(1, Ordering::Relaxed);
+        return Ok(empty_transcription_result(decode_ms));
+    }
+
+    let total_samples = pcm.len();
+    let audio_secs = total_samples as f64 / TARGET_SAMPLE_RATE as f64;
+    let chunks =
+        split_audio_chunks_balanced(&pcm, CHUNK_SAMPLES, SINGLE_CHUNK_MAX, state.ccd_info.len());
+    let pcm = Arc::new(pcm);
+
+    let t_infer = std::time::Instant::now();
+    let res = if chunks.len() == 1 {
+        let (start, end) = chunks[0];
+        let mut r = submit_chunk_job(state.clone(), pcm, start, end).await?;
+        let wall_infer_ms = t_infer.elapsed().as_secs_f64() * 1e3;
+        let total_ms = wall_infer_ms + decode_ms;
+        r.duration_secs = audio_secs;
+        r.stats.audio_secs = audio_secs;
+        r.stats.decode_ms = decode_ms;
+        r.stats.total_ms = total_ms;
+        r.stats.rtfx = if total_ms > 0.0 {
+            (audio_secs * 1000.0) / total_ms
+        } else {
+            0.0
+        };
+        r
+    } else {
+        let max_in_flight = (state.ccd_info.len() * 4).max(4);
+        let chunk_results: Vec<TranscriptionResult> = stream::iter(chunks)
+            .map(|(start, end)| submit_chunk_job(state.clone(), pcm.clone(), start, end))
+            .buffered(max_in_flight)
+            .try_collect()
+            .await?;
+
+        let wall_infer_ms = t_infer.elapsed().as_secs_f64() * 1e3;
+        let total_ms = wall_infer_ms + decode_ms;
+        let rtfx = if total_ms > 0.0 {
+            (audio_secs * 1000.0) / total_ms
+        } else {
+            0.0
+        };
+
+        let mut all_text = String::new();
+        let mut all_words = Vec::new();
+        let mut stats = TranscribeStats {
+            audio_secs,
+            decode_ms,
+            mel_ms: 0.0,
+            subsampling_ms: 0.0,
+            encoder_ms: 0.0,
+            tdt_ms: 0.0,
+            total_ms,
+            rtfx,
+            enc_ffn_ms: 0.0,
+            enc_attn_gemm_ms: 0.0,
+            enc_attn_flash_ms: 0.0,
+            enc_conv_ms: 0.0,
+            enc_norm_quant_ms: 0.0,
+        };
+        for r in chunk_results {
+            if !r.text.is_empty() {
+                if !all_text.is_empty() {
+                    all_text.push(' ');
+                }
+                all_text.push_str(&r.text);
+            }
+            all_words.extend(r.words);
+            stats.mel_ms += r.stats.mel_ms;
+            stats.subsampling_ms += r.stats.subsampling_ms;
+            stats.encoder_ms += r.stats.encoder_ms;
+            stats.tdt_ms += r.stats.tdt_ms;
+            stats.enc_ffn_ms += r.stats.enc_ffn_ms;
+            stats.enc_attn_gemm_ms += r.stats.enc_attn_gemm_ms;
+            stats.enc_attn_flash_ms += r.stats.enc_attn_flash_ms;
+            stats.enc_conv_ms += r.stats.enc_conv_ms;
+            stats.enc_norm_quant_ms += r.stats.enc_norm_quant_ms;
+        }
+        TranscriptionResult {
+            text: all_text,
+            words: all_words,
+            duration_secs: audio_secs,
+            stats,
+        }
+    };
 
     state.total_requests.fetch_add(1, Ordering::Relaxed);
     state
@@ -165,6 +287,25 @@ async fn dispatch_job(
         .total_proc_us
         .fetch_add((res.stats.total_ms * 1000.0) as u64, Ordering::Relaxed);
     Ok(res)
+}
+
+async fn dispatch_encoded(
+    state: &Arc<AppState>,
+    bytes: Vec<u8>,
+    ext: Option<String>,
+) -> Result<TranscriptionResult, (StatusCode, String)> {
+    let t_dec = std::time::Instant::now();
+    let pcm = tokio::task::spawn_blocking(move || decode_audio_bytes(&bytes, ext.as_deref()))
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "decode task failed".to_string(),
+            )
+        })?
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+    let decode_ms = t_dec.elapsed().as_secs_f64() * 1e3;
+    dispatch_pcm(state, pcm, decode_ms).await
 }
 
 async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
@@ -308,14 +449,7 @@ async fn openai_transcriptions(
     }
 
     let bytes = audio_bytes.ok_or((StatusCode::BAD_REQUEST, "missing 'file' field".to_string()))?;
-    let res = dispatch_job(
-        &state,
-        JobPayload::Encoded {
-            bytes,
-            ext: filename_ext,
-        },
-    )
-    .await?;
+    let res = dispatch_encoded(&state, bytes, filename_ext).await?;
     Ok(into_openai_response(res, &response_format))
 }
 
@@ -350,21 +484,26 @@ async fn raw_transcribe(
         }
     });
 
-    let payload = if hint == Some("pcm16") || ct.contains("audio/pcm") {
-        let mut pcm = Vec::with_capacity(body.len() / 2);
-        let scale = 1.0f32 / 32768.0f32;
-        for ch in body.as_chunks::<2>().0 {
-            pcm.push(i16::from_le_bytes(*ch) as f32 * scale);
-        }
-        JobPayload::Pcm16k(pcm)
+    let res = if hint == Some("pcm16") || ct.contains("audio/pcm") {
+        let t_dec = std::time::Instant::now();
+        let pcm = if body.len() > 512 * 1024 {
+            tokio::task::spawn_blocking(move || pcm16le_to_f32(&body))
+                .await
+                .map_err(|_| {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "pcm conversion failed".to_string(),
+                    )
+                })?
+        } else {
+            pcm16le_to_f32(&body)
+        };
+        let decode_ms = t_dec.elapsed().as_secs_f64() * 1e3;
+        dispatch_pcm(&state, pcm, decode_ms).await?
     } else {
-        JobPayload::Encoded {
-            bytes: body.to_vec(),
-            ext: hint.map(|s| s.to_string()),
-        }
+        dispatch_encoded(&state, body.to_vec(), hint.map(|s| s.to_string())).await?
     };
 
-    let res = dispatch_job(&state, payload).await?;
     let fmt = q.response_format.as_deref().unwrap_or("verbose_json");
     Ok(into_openai_response(res, fmt))
 }
@@ -409,7 +548,7 @@ async fn handle_ws(state: Arc<AppState>, socket: WebSocket) {
                 if is_final || emit_partial {
                     samples_since_infer = 0;
                     let snapshot = pcm_buf.clone();
-                    if let Ok(res) = dispatch_job(&state, JobPayload::Pcm16k(snapshot)).await {
+                    if let Ok(res) = dispatch_pcm(&state, snapshot, 0.0).await {
                         let ev = serde_json::json!({
                             "type": if is_final { "final" } else { "partial" },
                             "text": res.text,
@@ -436,7 +575,7 @@ async fn handle_ws(state: Arc<AppState>, socket: WebSocket) {
                     let snapshot = std::mem::take(&mut pcm_buf);
                     samples_since_infer = 0;
                     silence_samples = 0;
-                    if let Ok(res) = dispatch_job(&state, JobPayload::Pcm16k(snapshot)).await {
+                    if let Ok(res) = dispatch_pcm(&state, snapshot, 0.0).await {
                         let ev = serde_json::json!({
                             "type": "final",
                             "text": res.text,
@@ -532,8 +671,7 @@ async fn shutdown_signal() {
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
 
     let mut listen_str =
@@ -550,6 +688,11 @@ async fn main() -> Result<()> {
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(256);
+    let io_threads: usize = std::env::var("SCRIBE_IO_THREADS")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(4)
+        .max(1);
 
     let mut i = 1;
     while i < args.len() {
@@ -574,6 +717,30 @@ async fn main() -> Result<()> {
         }
     }
 
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(io_threads)
+        .max_blocking_threads(io_threads.max(4))
+        .thread_name("scribe-io")
+        .enable_all()
+        .build()
+        .context("failed to build Tokio runtime")?;
+
+    rt.block_on(run_server(
+        listen_str,
+        model_path,
+        ccd_mode,
+        api_key,
+        max_body_mb,
+    ))
+}
+
+async fn run_server(
+    listen_str: String,
+    model_path: PathBuf,
+    ccd_mode: String,
+    api_key: Option<String>,
+    max_body_mb: usize,
+) -> Result<()> {
     let addr: SocketAddr = listen_str
         .parse()
         .with_context(|| format!("invalid listen address '{listen_str}'"))?;
@@ -591,7 +758,7 @@ async fn main() -> Result<()> {
         vec![select_ccd(&all_ccds, None, true)]
     };
 
-    let (tx, rx) = mpsc::channel::<Job>(128);
+    let (tx, rx) = mpsc::channel::<Job>(256);
     let shared_rx = Arc::new(tokio::sync::Mutex::new(rx));
     for ccd in &selected_ccds {
         spawn_ccd_worker(weights.clone(), ccd.clone(), shared_rx.clone());

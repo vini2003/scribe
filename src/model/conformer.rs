@@ -276,48 +276,83 @@ impl<'a> ConformerEncoder<'a> {
             } else {
                 None
             };
-            run_linear(
-                t_len,
-                D_MODEL,
-                D_MODEL,
-                &arena.norm[..n_m1024],
-                &arena.a_bf16[..n_m1024],
-                &arena.a_i8[..n_m1024],
-                &arena.a_scale[..t_len],
-                &arena.a_row_sum[..t_len],
-                &layer.attn_wq,
-                None,
-                &mut arena.q[..n_m1024],
-                pool,
-            );
-            run_linear(
-                t_len,
-                D_MODEL,
-                D_MODEL,
-                &arena.norm[..n_m1024],
-                &arena.a_bf16[..n_m1024],
-                &arena.a_i8[..n_m1024],
-                &arena.a_scale[..t_len],
-                &arena.a_row_sum[..t_len],
-                &layer.attn_wk,
-                None,
-                &mut arena.k[..n_m1024],
-                pool,
-            );
-            run_linear(
-                t_len,
-                D_MODEL,
-                D_MODEL,
-                &arena.norm[..n_m1024],
-                &arena.a_bf16[..n_m1024],
-                &arena.a_i8[..n_m1024],
-                &arena.a_scale[..t_len],
-                &arena.a_row_sum[..t_len],
-                &layer.attn_wv,
-                None,
-                &mut arena.v[..n_m1024],
-                pool,
-            );
+            if let (
+                LinearWeight::Vnni {
+                    packed: wqp,
+                    scale: wqs,
+                },
+                LinearWeight::Vnni {
+                    packed: wkp,
+                    scale: wks,
+                },
+                LinearWeight::Vnni {
+                    packed: wvp,
+                    scale: wvs,
+                },
+            ) = (&layer.attn_wq, &layer.attn_wk, &layer.attn_wv)
+            {
+                gemm_vnni::gemm_vnni_qkv(
+                    t_len,
+                    D_MODEL,
+                    D_MODEL,
+                    &arena.a_i8[..n_m1024],
+                    &arena.a_scale[..t_len],
+                    &arena.a_row_sum[..t_len],
+                    wqp,
+                    wqs,
+                    wkp,
+                    wks,
+                    wvp,
+                    wvs,
+                    &mut arena.q[..n_m1024],
+                    &mut arena.k[..n_m1024],
+                    &mut arena.v[..n_m1024],
+                    pool,
+                );
+            } else {
+                run_linear(
+                    t_len,
+                    D_MODEL,
+                    D_MODEL,
+                    &arena.norm[..n_m1024],
+                    &arena.a_bf16[..n_m1024],
+                    &arena.a_i8[..n_m1024],
+                    &arena.a_scale[..t_len],
+                    &arena.a_row_sum[..t_len],
+                    &layer.attn_wq,
+                    None,
+                    &mut arena.q[..n_m1024],
+                    pool,
+                );
+                run_linear(
+                    t_len,
+                    D_MODEL,
+                    D_MODEL,
+                    &arena.norm[..n_m1024],
+                    &arena.a_bf16[..n_m1024],
+                    &arena.a_i8[..n_m1024],
+                    &arena.a_scale[..t_len],
+                    &arena.a_row_sum[..t_len],
+                    &layer.attn_wk,
+                    None,
+                    &mut arena.k[..n_m1024],
+                    pool,
+                );
+                run_linear(
+                    t_len,
+                    D_MODEL,
+                    D_MODEL,
+                    &arena.norm[..n_m1024],
+                    &arena.a_bf16[..n_m1024],
+                    &arena.a_i8[..n_m1024],
+                    &arena.a_scale[..t_len],
+                    &arena.a_row_sum[..t_len],
+                    &layer.attn_wv,
+                    None,
+                    &mut arena.v[..n_m1024],
+                    pool,
+                );
+            }
             if let Some(s) = t3 {
                 tm.attn_gemm_ns += s.elapsed().as_nanos() as u64;
             }
@@ -355,7 +390,7 @@ impl<'a> ConformerEncoder<'a> {
                     layer.pos_v,
                     &layer.p_pos_bf16_heads,
                     layer.p_tiles_per_head,
-                    &mut arena.ff_hidden[..n_m4096],
+                    &mut arena.attn_scratch,
                     &mut arena.attn_out[..n_m1024],
                     pool,
                 );
@@ -449,26 +484,41 @@ impl<'a> ConformerEncoder<'a> {
                 &mut arena.q[..n_m1024],
                 pool,
             );
-            ops::depthwise_conv1d_k9_silu(
-                t_len,
-                D_MODEL,
-                &arena.q[..n_m1024],
-                &layer.conv_dw_w_9xc,
-                layer.conv_dw_b,
-                &mut arena.k[..n_m1024],
-                pool,
-            );
-            prep_only(
-                self.precision,
-                t_len,
-                D_MODEL,
-                &arena.k[..n_m1024],
-                &mut arena.a_bf16[..n_m1024],
-                &mut arena.a_i8[..n_m1024],
-                &mut arena.a_scale[..t_len],
-                &mut arena.a_row_sum[..t_len],
-                pool,
-            );
+            if self.precision == Precision::Int8Vnni {
+                ops::depthwise_conv1d_k9_silu_quantize_i8(
+                    t_len,
+                    D_MODEL,
+                    &arena.q[..n_m1024],
+                    &layer.conv_dw_w_9xc,
+                    layer.conv_dw_b,
+                    &mut arena.k[..n_m1024],
+                    &mut arena.a_i8[..n_m1024],
+                    &mut arena.a_scale[..t_len],
+                    &mut arena.a_row_sum[..t_len],
+                    pool,
+                );
+            } else {
+                ops::depthwise_conv1d_k9_silu(
+                    t_len,
+                    D_MODEL,
+                    &arena.q[..n_m1024],
+                    &layer.conv_dw_w_9xc,
+                    layer.conv_dw_b,
+                    &mut arena.k[..n_m1024],
+                    pool,
+                );
+                prep_only(
+                    self.precision,
+                    t_len,
+                    D_MODEL,
+                    &arena.k[..n_m1024],
+                    &mut arena.a_bf16[..n_m1024],
+                    &mut arena.a_i8[..n_m1024],
+                    &mut arena.a_scale[..t_len],
+                    &mut arena.a_row_sum[..t_len],
+                    pool,
+                );
+            }
             run_linear(
                 t_len,
                 D_MODEL,

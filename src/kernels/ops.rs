@@ -211,10 +211,16 @@ unsafe fn layer_norm_q_i8_avx512(
     let sign_mask = _mm512_set1_epi32(0x7FFF_FFFFu32 as i32);
     let vmin = _mm512_set1_ps(-127.0f32);
     let vmax = _mm512_set1_ps(127.0f32);
+    let mut stack_tmp = [0.0f32; 1024];
 
     for r in r0..r1 {
         let xp = x.add(r * dim);
-        let np = norm_out.add(r * dim);
+        // Avoid writing dead `[T, 1024]` f32 norm output to DRAM when `dim <= 1024`.
+        let tmp_p = if dim <= 1024 {
+            stack_tmp.as_mut_ptr()
+        } else {
+            norm_out.add(r * dim)
+        };
         let dp = dst_i8.add(r * dim);
 
         let mut s0 = _mm512_setzero_ps();
@@ -250,7 +256,7 @@ unsafe fn layer_norm_q_i8_avx512(
                 _mm512_loadu_ps(w.add(k)),
                 _mm512_loadu_ps(b.add(k)),
             );
-            _mm512_storeu_ps(np.add(k), y);
+            _mm512_storeu_ps(tmp_p.add(k), y);
             let ya = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(y), sign_mask));
             vmax_abs = _mm512_max_ps(vmax_abs, ya);
             k += 16;
@@ -264,7 +270,7 @@ unsafe fn layer_norm_q_i8_avx512(
         let mut sum_i32 = _mm512_setzero_si512();
         let mut qk = 0usize;
         while qk < dim {
-            let v = _mm512_mul_ps(_mm512_loadu_ps(np.add(qk)), inv_scale);
+            let v = _mm512_mul_ps(_mm512_loadu_ps(tmp_p.add(qk)), inv_scale);
             let vc = _mm512_min_ps(_mm512_max_ps(v, vmin), vmax);
             let qi = _mm512_cvtps_epi32(vc);
             sum_i32 = _mm512_add_epi32(sum_i32, qi);
@@ -465,6 +471,163 @@ pub fn depthwise_conv1d_k9_silu(
     }
 }
 
+/// Fused Depthwise 1D convolution (`kernel = 9`, `pad = 4`) + SiLU + per-row INT8 quantization,
+/// eliminating the intermediate `[T, 1024]` DRAM round-trip and extra barrier before `conv.pw2`.
+#[allow(clippy::too_many_arguments)]
+pub fn depthwise_conv1d_k9_silu_quantize_i8(
+    t_len: usize,
+    c: usize,
+    input: &[f32],
+    w_9xc: &[f32],
+    bias: &[f32],
+    scratch_f32: &mut [f32],
+    dst_i8: &mut [i8],
+    scales: &mut [f32],
+    row_sums_128: &mut [f32],
+    pool: &CcdPool,
+) {
+    debug_assert_eq!(c % 16, 0);
+    debug_assert!(w_9xc.len() >= 9 * c);
+    if c > 1024 {
+        depthwise_conv1d_k9_silu(t_len, c, input, w_9xc, bias, scratch_f32, pool);
+        crate::kernels::gemm_vnni::quantize_rows_i8(
+            t_len,
+            c,
+            scratch_f32,
+            dst_i8,
+            scales,
+            row_sums_128,
+            pool,
+        );
+        return;
+    }
+
+    let in_addr = input.as_ptr() as usize;
+    let w_addr = w_9xc.as_ptr() as usize;
+    let b_addr = bias.as_ptr() as usize;
+    let d_addr = dst_i8.as_mut_ptr() as usize;
+    let sc_addr = scales.as_mut_ptr() as usize;
+    let rs_addr = row_sums_128.as_mut_ptr() as usize;
+
+    let run = |t0: usize, t1: usize| unsafe {
+        dw_conv1d_k9_silu_q_i8_avx512(
+            t0,
+            t1,
+            t_len,
+            c,
+            in_addr as *const f32,
+            w_addr as *const f32,
+            b_addr as *const f32,
+            d_addr as *mut i8,
+            sc_addr as *mut f32,
+            rs_addr as *mut f32,
+        );
+    };
+    if t_len >= 32 {
+        pool.parallel_for(t_len, |_, s, e| run(s, e));
+    } else {
+        run(0, t_len);
+    }
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn dw_conv1d_k9_silu_q_i8_avx512(
+    t0: usize,
+    t1: usize,
+    t_len: usize,
+    c: usize,
+    input: *const f32,
+    w_9xc: *const f32,
+    bias: *const f32,
+    dst_i8: *mut i8,
+    scales: *mut f32,
+    row_sums_128: *mut f32,
+) {
+    let one = _mm512_set1_ps(1.0f32);
+    let neg_one = _mm512_set1_ps(-1.0f32);
+    let sign_mask = _mm512_set1_epi32(0x7FFF_FFFFu32 as i32);
+    let vmin = _mm512_set1_ps(-127.0f32);
+    let vmax = _mm512_set1_ps(127.0f32);
+
+    // Block 8 rows at a time in 32 KB L1D stack buffer while pinning 9 weights + bias in ZMMs.
+    let mut tile = [0.0f32; 8 * 1024];
+    let mut tb = t0;
+    while tb < t1 {
+        let rows = (t1 - tb).min(8);
+        let mut vmax_rows = [_mm512_setzero_ps(); 8];
+
+        let mut ch = 0usize;
+        while ch < c {
+            let bv = _mm512_loadu_ps(bias.add(ch));
+            let w0 = _mm512_loadu_ps(w_9xc.add(ch));
+            let w1 = _mm512_loadu_ps(w_9xc.add(c + ch));
+            let w2 = _mm512_loadu_ps(w_9xc.add(2 * c + ch));
+            let w3 = _mm512_loadu_ps(w_9xc.add(3 * c + ch));
+            let w4 = _mm512_loadu_ps(w_9xc.add(4 * c + ch));
+            let w5 = _mm512_loadu_ps(w_9xc.add(5 * c + ch));
+            let w6 = _mm512_loadu_ps(w_9xc.add(6 * c + ch));
+            let w7 = _mm512_loadu_ps(w_9xc.add(7 * c + ch));
+            let w8 = _mm512_loadu_ps(w_9xc.add(8 * c + ch));
+            let ws = [w0, w1, w2, w3, w4, w5, w6, w7, w8];
+
+            for r in 0..rows {
+                let t = tb + r;
+                let mut acc = bv;
+                if t >= 4 && t + 4 < t_len {
+                    let base = (t - 4) * c + ch;
+                    acc = _mm512_fmadd_ps(_mm512_loadu_ps(input.add(base)), w0, acc);
+                    acc = _mm512_fmadd_ps(_mm512_loadu_ps(input.add(base + c)), w1, acc);
+                    acc = _mm512_fmadd_ps(_mm512_loadu_ps(input.add(base + 2 * c)), w2, acc);
+                    acc = _mm512_fmadd_ps(_mm512_loadu_ps(input.add(base + 3 * c)), w3, acc);
+                    acc = _mm512_fmadd_ps(_mm512_loadu_ps(input.add(base + 4 * c)), w4, acc);
+                    acc = _mm512_fmadd_ps(_mm512_loadu_ps(input.add(base + 5 * c)), w5, acc);
+                    acc = _mm512_fmadd_ps(_mm512_loadu_ps(input.add(base + 6 * c)), w6, acc);
+                    acc = _mm512_fmadd_ps(_mm512_loadu_ps(input.add(base + 7 * c)), w7, acc);
+                    acc = _mm512_fmadd_ps(_mm512_loadu_ps(input.add(base + 8 * c)), w8, acc);
+                } else {
+                    for (tap, &wv) in ws.iter().enumerate() {
+                        let src_t = t as isize + (tap as isize) - 4;
+                        if src_t >= 0 && (src_t as usize) < t_len {
+                            let xv = _mm512_loadu_ps(input.add((src_t as usize) * c + ch));
+                            acc = _mm512_fmadd_ps(xv, wv, acc);
+                        }
+                    }
+                }
+                let emx = exp_ps_avx512(_mm512_mul_ps(acc, neg_one));
+                let y = _mm512_div_ps(acc, _mm512_add_ps(one, emx));
+                _mm512_storeu_ps(tile.as_mut_ptr().add(r * c + ch), y);
+                let ya = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(y), sign_mask));
+                vmax_rows[r] = _mm512_max_ps(vmax_rows[r], ya);
+            }
+            ch += 16;
+        }
+
+        for (r, &vm) in vmax_rows.iter().enumerate().take(rows) {
+            let t = tb + r;
+            let tp = tile.as_ptr().add(r * c);
+            let dp = dst_i8.add(t * c);
+            let max_abs = _mm512_reduce_max_ps(vm);
+            let scale = (max_abs / 127.0f32).max(1e-12f32);
+            let inv_scale = _mm512_set1_ps(1.0f32 / scale);
+            *scales.add(t) = scale;
+
+            let mut sum_i32 = _mm512_setzero_si512();
+            let mut qk = 0usize;
+            while qk < c {
+                let v = _mm512_mul_ps(_mm512_loadu_ps(tp.add(qk)), inv_scale);
+                let vc = _mm512_min_ps(_mm512_max_ps(v, vmin), vmax);
+                let qi = _mm512_cvtps_epi32(vc);
+                sum_i32 = _mm512_add_epi32(sum_i32, qi);
+                _mm_storeu_si128(dp.add(qk) as *mut __m128i, _mm512_cvtepi32_epi8(qi));
+                qk += 16;
+            }
+            *row_sums_128.add(t) = (_mm512_reduce_add_epi32(sum_i32) as f32) * 128.0f32;
+        }
+        tb += rows;
+    }
+}
+
 #[target_feature(enable = "avx512f")]
 #[allow(clippy::too_many_arguments)]
 unsafe fn dw_conv1d_k9_silu_avx512(
@@ -480,32 +643,64 @@ unsafe fn dw_conv1d_k9_silu_avx512(
     let one = _mm512_set1_ps(1.0f32);
     let neg_one = _mm512_set1_ps(-1.0f32);
 
-    for t in t0..t1 {
-        let dst = out.add(t * c);
-        let mut ch = 0usize;
-        while ch < c {
-            let mut acc = _mm512_loadu_ps(bias.add(ch));
-            for tap in 0..9usize {
-                let src_t = t as isize + (tap as isize) - 4;
-                if src_t >= 0 && (src_t as usize) < t_len {
-                    let xv = _mm512_loadu_ps(input.add((src_t as usize) * c + ch));
-                    let wv = _mm512_loadu_ps(w_9xc.add(tap * c + ch));
-                    acc = _mm512_fmadd_ps(xv, wv, acc);
+    // Pin the 9 weight vectors + bias in 10 ZMM registers across all `t0..t1`.
+    let mut ch = 0usize;
+    while ch < c {
+        let bv = _mm512_loadu_ps(bias.add(ch));
+        let w0 = _mm512_loadu_ps(w_9xc.add(ch));
+        let w1 = _mm512_loadu_ps(w_9xc.add(c + ch));
+        let w2 = _mm512_loadu_ps(w_9xc.add(2 * c + ch));
+        let w3 = _mm512_loadu_ps(w_9xc.add(3 * c + ch));
+        let w4 = _mm512_loadu_ps(w_9xc.add(4 * c + ch));
+        let w5 = _mm512_loadu_ps(w_9xc.add(5 * c + ch));
+        let w6 = _mm512_loadu_ps(w_9xc.add(6 * c + ch));
+        let w7 = _mm512_loadu_ps(w_9xc.add(7 * c + ch));
+        let w8 = _mm512_loadu_ps(w_9xc.add(8 * c + ch));
+        let ws = [w0, w1, w2, w3, w4, w5, w6, w7, w8];
+
+        for t in t0..t1 {
+            let mut acc = bv;
+            if t >= 4 && t + 4 < t_len {
+                let base = (t - 4) * c + ch;
+                acc = _mm512_fmadd_ps(_mm512_loadu_ps(input.add(base)), w0, acc);
+                acc = _mm512_fmadd_ps(_mm512_loadu_ps(input.add(base + c)), w1, acc);
+                acc = _mm512_fmadd_ps(_mm512_loadu_ps(input.add(base + 2 * c)), w2, acc);
+                acc = _mm512_fmadd_ps(_mm512_loadu_ps(input.add(base + 3 * c)), w3, acc);
+                acc = _mm512_fmadd_ps(_mm512_loadu_ps(input.add(base + 4 * c)), w4, acc);
+                acc = _mm512_fmadd_ps(_mm512_loadu_ps(input.add(base + 5 * c)), w5, acc);
+                acc = _mm512_fmadd_ps(_mm512_loadu_ps(input.add(base + 6 * c)), w6, acc);
+                acc = _mm512_fmadd_ps(_mm512_loadu_ps(input.add(base + 7 * c)), w7, acc);
+                acc = _mm512_fmadd_ps(_mm512_loadu_ps(input.add(base + 8 * c)), w8, acc);
+            } else {
+                for (tap, &wv) in ws.iter().enumerate() {
+                    let src_t = t as isize + (tap as isize) - 4;
+                    if src_t >= 0 && (src_t as usize) < t_len {
+                        let xv = _mm512_loadu_ps(input.add((src_t as usize) * c + ch));
+                        acc = _mm512_fmadd_ps(xv, wv, acc);
+                    }
                 }
             }
             let emx = exp_ps_avx512(_mm512_mul_ps(acc, neg_one));
             let y = _mm512_div_ps(acc, _mm512_add_ps(one, emx));
-            _mm512_storeu_ps(dst.add(ch), y);
-            ch += 16;
+            _mm512_storeu_ps(out.add(t * c + ch), y);
         }
+        ch += 16;
     }
+}
+
+/// Returns per-head `f32` scratch requirement for `rel_pos_attention_fast(t_len, ...)`.
+pub const fn attn_per_head_f32(t_len: usize) -> usize {
+    let t_pad16 = (t_len + 15) & !15;
+    let max_scores_stride = if t_pad16 > 64 { t_pad16 } else { 64 };
+    let pos_stride = max_scores_stride + 32;
+    t_pad16 * 64 + t_len * 128 + 6 * max_scores_stride + 6 * pos_stride
 }
 
 /// Multi-head Relative Position Self-Attention (`n_heads = 8`, `head_dim = 128`, `d_model = 1024`).
 ///
-/// Uses 1-head-per-core L2-cache-resident execution with BF16 `vdpbf16ps` (`4 x 16` tiles)
-/// for `(Q + pos_u) K^T + rel_shift((Q + pos_v) P_pos^T)`, vectorized AVX-512 softmax,
-/// and 4-query-blocked `Attn @ V`.
+/// Uses 1-head-per-core L2-cache-resident execution with BF16 `vdpbf16ps` (`6 x 16` tiles),
+/// zero heap allocations, native `_mm512_cvtne2ps_pbh`, vectorized AVX-512 softmax,
+/// and branch-free 6-query-blocked `Attn @ V`.
 #[allow(clippy::too_many_arguments)]
 pub fn rel_pos_attention_fast(
     t_len: usize,
@@ -519,7 +714,7 @@ pub fn rel_pos_attention_fast(
     pos_v: &[f32],
     p_pos_bf16_heads: &[u16],
     p_tiles_per_head: usize,
-    scratch: &mut [f32], // needs >= n_heads * (t_len_pad16 * 64 + t_len * 128) floats
+    scratch: &mut [f32], // needs >= n_heads * attn_per_head_f32(t_len)
     out: &mut [f32],
     pool: &CcdPool,
 ) {
@@ -535,8 +730,7 @@ pub fn rel_pos_attention_fast(
     let o_addr = out.as_mut_ptr() as usize;
 
     let t_pad16 = (t_len + 15) & !15;
-    // Per head scratch: k_bf16 packed [t_pad16 * 128 u16 = t_pad16 * 64 f32] + v_head [t_len * 128 f32]
-    let per_head_f32 = t_pad16 * 64 + t_len * 128;
+    let per_head_f32 = attn_per_head_f32(t_len);
     debug_assert!(scratch.len() >= n_heads * per_head_f32);
 
     pool.parallel_for(n_heads, |_, h_start, h_end| unsafe {
@@ -564,16 +758,13 @@ pub fn rel_pos_attention_fast(
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512bf16")]
 #[inline]
 unsafe fn f32_to_bf16_128(src: *const f32, dst: *mut u16) {
-    let bias_base = _mm512_set1_epi32(0x7FFF);
-    let one = _mm512_set1_epi32(1);
     let mut i = 0usize;
     while i < 128 {
-        let v = _mm512_loadu_si512(src.add(i) as *const __m512i);
-        let lsb = _mm512_and_si512(_mm512_srli_epi32(v, 16), one);
-        let rb = _mm512_add_epi32(bias_base, lsb);
-        let rounded = _mm512_srli_epi32(_mm512_add_epi32(v, rb), 16);
-        _mm256_storeu_si256(dst.add(i) as *mut __m256i, _mm512_cvtepi32_epi16(rounded));
-        i += 16;
+        let lo = _mm512_loadu_ps(src.add(i));
+        let hi = _mm512_loadu_ps(src.add(i + 16));
+        let packed: __m512i = std::mem::transmute(_mm512_cvtne2ps_pbh(hi, lo));
+        _mm512_storeu_si512(dst.add(i) as *mut __m512i, packed);
+        i += 32;
     }
 }
 
@@ -598,25 +789,20 @@ unsafe fn rel_attn_bf16_heads(
     out_ptr: *mut f32,
 ) {
     const HEAD_DIM: usize = 128;
-    let inv_sqrt_d = 1.0f32 / (HEAD_DIM as f32).sqrt();
-    let v_inv_sqrt = _mm512_set1_ps(inv_sqrt_d);
-    let bias_base = _mm512_set1_epi32(0x7FFF);
-    let one_i32 = _mm512_set1_epi32(1);
-
     let k_tiles = t_pad16 / 16;
-    let mut qu_bf16 = [0u16; 4 * 128];
-    let mut qv_bf16 = [0u16; 4 * 128];
-
     let max_scores_stride = t_pad16.max(64);
-    let mut scores_buf = vec![0.0f32; 4 * max_scores_stride];
     let pos_stride = max_scores_stride + 32;
-    let mut pos_buf = vec![0.0f32; 4 * pos_stride];
+
+    let mut qu_bf16 = [0u16; 6 * 128];
+    let mut qv_bf16 = [0u16; 6 * 128];
 
     for h in h_start..h_end {
         let h_off = h * HEAD_DIM;
         let head_sc = sc_ptr.add(h * per_head_f32);
         let k_packed = head_sc as *mut u16; // [k_tiles, 64, 16, 2] u16
         let v_head = head_sc.add(t_pad16 * 64); // [t_len, 128] f32
+        let scores_buf = v_head.add(t_len * 128); // [6, max_scores_stride] f32
+        let pos_buf = scores_buf.add(6 * max_scores_stride); // [6, pos_stride] f32
 
         // Pack K_h into [k_tiles, 64, 16, 2] BF16 and copy V_h contiguously [t_len, 128]
         let k_tile_stride = 64 * 16 * 2; // 2048 u16
@@ -648,287 +834,325 @@ unsafe fn rel_attn_bf16_heads(
         let pv = pv_ptr.add(h_off);
 
         let mut q0 = 0usize;
-        while q0 < t_len {
-            let q_cnt = (t_len - q0).min(4);
-            // Prepare qu_bf16[0..q_cnt] and qv_bf16[0..q_cnt]
-            for r in 0..q_cnt {
-                let qr = q_ptr.add((q0 + r) * d_model + h_off);
-                let qu_dst = qu_bf16.as_mut_ptr().add(r * 128);
-                let qv_dst = qv_bf16.as_mut_ptr().add(r * 128);
-                let mut i = 0usize;
-                while i < 128 {
-                    let qv_raw = _mm512_loadu_ps(qr.add(i));
-                    let vu = _mm512_add_ps(qv_raw, _mm512_loadu_ps(pu.add(i)));
-                    let vv = _mm512_add_ps(qv_raw, _mm512_loadu_ps(pv.add(i)));
+        while q0 + 6 <= t_len {
+            rel_attn_qblock::<6>(
+                q0,
+                t_len,
+                d_model,
+                h_off,
+                max_rel,
+                k_tiles,
+                k_tile_stride,
+                max_scores_stride,
+                pos_stride,
+                q_ptr,
+                pu,
+                pv,
+                k_packed,
+                p_head,
+                v_head,
+                &mut qu_bf16,
+                &mut qv_bf16,
+                scores_buf,
+                pos_buf,
+                out_ptr,
+            );
+            q0 += 6;
+        }
+        match t_len - q0 {
+            5 => rel_attn_qblock::<5>(
+                q0,
+                t_len,
+                d_model,
+                h_off,
+                max_rel,
+                k_tiles,
+                k_tile_stride,
+                max_scores_stride,
+                pos_stride,
+                q_ptr,
+                pu,
+                pv,
+                k_packed,
+                p_head,
+                v_head,
+                &mut qu_bf16,
+                &mut qv_bf16,
+                scores_buf,
+                pos_buf,
+                out_ptr,
+            ),
+            4 => rel_attn_qblock::<4>(
+                q0,
+                t_len,
+                d_model,
+                h_off,
+                max_rel,
+                k_tiles,
+                k_tile_stride,
+                max_scores_stride,
+                pos_stride,
+                q_ptr,
+                pu,
+                pv,
+                k_packed,
+                p_head,
+                v_head,
+                &mut qu_bf16,
+                &mut qv_bf16,
+                scores_buf,
+                pos_buf,
+                out_ptr,
+            ),
+            3 => rel_attn_qblock::<3>(
+                q0,
+                t_len,
+                d_model,
+                h_off,
+                max_rel,
+                k_tiles,
+                k_tile_stride,
+                max_scores_stride,
+                pos_stride,
+                q_ptr,
+                pu,
+                pv,
+                k_packed,
+                p_head,
+                v_head,
+                &mut qu_bf16,
+                &mut qv_bf16,
+                scores_buf,
+                pos_buf,
+                out_ptr,
+            ),
+            2 => rel_attn_qblock::<2>(
+                q0,
+                t_len,
+                d_model,
+                h_off,
+                max_rel,
+                k_tiles,
+                k_tile_stride,
+                max_scores_stride,
+                pos_stride,
+                q_ptr,
+                pu,
+                pv,
+                k_packed,
+                p_head,
+                v_head,
+                &mut qu_bf16,
+                &mut qv_bf16,
+                scores_buf,
+                pos_buf,
+                out_ptr,
+            ),
+            1 => rel_attn_qblock::<1>(
+                q0,
+                t_len,
+                d_model,
+                h_off,
+                max_rel,
+                k_tiles,
+                k_tile_stride,
+                max_scores_stride,
+                pos_stride,
+                q_ptr,
+                pu,
+                pv,
+                k_packed,
+                p_head,
+                v_head,
+                &mut qu_bf16,
+                &mut qv_bf16,
+                scores_buf,
+                pos_buf,
+                out_ptr,
+            ),
+            _ => {}
+        }
+    }
+}
 
-                    let ui = _mm512_castps_si512(vu);
-                    let u_rb = _mm512_add_epi32(
-                        bias_base,
-                        _mm512_and_si512(_mm512_srli_epi32(ui, 16), one_i32),
-                    );
-                    let u_bf =
-                        _mm512_cvtepi32_epi16(_mm512_srli_epi32(_mm512_add_epi32(ui, u_rb), 16));
-                    _mm256_storeu_si256(qu_dst.add(i) as *mut __m256i, u_bf);
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512bf16")]
+#[allow(clippy::too_many_arguments)]
+#[inline]
+unsafe fn rel_attn_qblock<const QB: usize>(
+    q0: usize,
+    t_len: usize,
+    d_model: usize,
+    h_off: usize,
+    max_rel: usize,
+    k_tiles: usize,
+    k_tile_stride: usize,
+    max_scores_stride: usize,
+    pos_stride: usize,
+    q_ptr: *const f32,
+    pu: *const f32,
+    pv: *const f32,
+    k_packed: *const u16,
+    p_head: *const u16,
+    v_head: *const f32,
+    qu_bf16: &mut [u16; 6 * 128],
+    qv_bf16: &mut [u16; 6 * 128],
+    scores_buf: *mut f32,
+    pos_buf: *mut f32,
+    out_ptr: *mut f32,
+) {
+    const HEAD_DIM: usize = 128;
+    let inv_sqrt_d = 1.0f32 / (HEAD_DIM as f32).sqrt();
+    let v_inv_sqrt = _mm512_set1_ps(inv_sqrt_d);
 
-                    let vi = _mm512_castps_si512(vv);
-                    let v_rb = _mm512_add_epi32(
-                        bias_base,
-                        _mm512_and_si512(_mm512_srli_epi32(vi, 16), one_i32),
-                    );
-                    let v_bf =
-                        _mm512_cvtepi32_epi16(_mm512_srli_epi32(_mm512_add_epi32(vi, v_rb), 16));
-                    _mm256_storeu_si256(qv_dst.add(i) as *mut __m256i, v_bf);
-                    i += 16;
-                }
+    // Prepare qu_bf16[0..QB] and qv_bf16[0..QB] using native `_mm512_cvtne2ps_pbh`.
+    for r in 0..QB {
+        let qr = q_ptr.add((q0 + r) * d_model + h_off);
+        let qu_dst = qu_bf16.as_mut_ptr().add(r * 128);
+        let qv_dst = qv_bf16.as_mut_ptr().add(r * 128);
+        let mut i = 0usize;
+        while i < 128 {
+            let q_lo = _mm512_loadu_ps(qr.add(i));
+            let q_hi = _mm512_loadu_ps(qr.add(i + 16));
+            let u_lo = _mm512_add_ps(q_lo, _mm512_loadu_ps(pu.add(i)));
+            let u_hi = _mm512_add_ps(q_hi, _mm512_loadu_ps(pu.add(i + 16)));
+            let u_bf: __m512i = std::mem::transmute(_mm512_cvtne2ps_pbh(u_hi, u_lo));
+            _mm512_storeu_si512(qu_dst.add(i) as *mut __m512i, u_bf);
+
+            let v_lo = _mm512_add_ps(q_lo, _mm512_loadu_ps(pv.add(i)));
+            let v_hi = _mm512_add_ps(q_hi, _mm512_loadu_ps(pv.add(i + 16)));
+            let v_bf: __m512i = std::mem::transmute(_mm512_cvtne2ps_pbh(v_hi, v_lo));
+            _mm512_storeu_si512(qv_dst.add(i) as *mut __m512i, v_bf);
+            i += 32;
+        }
+    }
+
+    // 1) Branch-free Q_u @ K_h^T -> scores_buf[r, 0..t_pad16]
+    let qu_base = qu_bf16.as_ptr() as *const i32;
+    for kt in 0..k_tiles {
+        let b_ptr = k_packed.add(kt * k_tile_stride) as *const __m512i;
+        let mut a = [_mm512_setzero_ps(); QB];
+        for kp in 0..64 {
+            let bv: __m512bh = std::mem::transmute(_mm512_loadu_si512(b_ptr.add(kp)));
+            for (r, acc) in a.iter_mut().enumerate() {
+                let pair = *qu_base.add(r * 64 + kp);
+                *acc = _mm512_dpbf16_ps(*acc, bv, std::mem::transmute(_mm512_set1_epi32(pair)));
             }
+        }
+        let col = kt * 16;
+        for (r, &acc) in a.iter().enumerate() {
+            _mm512_storeu_ps(scores_buf.add(r * max_scores_stride + col), acc);
+        }
+    }
 
-            // 1) Q_u @ K_h^T -> scores_buf[r, 0..t_pad16]
-            for kt in 0..k_tiles {
-                let b_ptr = k_packed.add(kt * k_tile_stride) as *const __m512i;
-                let mut a0 = _mm512_setzero_ps();
-                let mut a1 = _mm512_setzero_ps();
-                let mut a2 = _mm512_setzero_ps();
-                let mut a3 = _mm512_setzero_ps();
-                let qp0 = qu_bf16.as_ptr() as *const i32;
-                let qp1 = qu_bf16.as_ptr().add(128) as *const i32;
-                let qp2 = qu_bf16.as_ptr().add(256) as *const i32;
-                let qp3 = qu_bf16.as_ptr().add(384) as *const i32;
-                for kp in 0..64 {
-                    let bv: __m512bh = std::mem::transmute(_mm512_loadu_si512(b_ptr.add(kp)));
-                    a0 = _mm512_dpbf16_ps(
-                        a0,
-                        bv,
-                        std::mem::transmute(_mm512_set1_epi32(*qp0.add(kp))),
-                    );
-                    if q_cnt > 1 {
-                        a1 = _mm512_dpbf16_ps(
-                            a1,
-                            bv,
-                            std::mem::transmute(_mm512_set1_epi32(*qp1.add(kp))),
-                        );
-                    }
-                    if q_cnt > 2 {
-                        a2 = _mm512_dpbf16_ps(
-                            a2,
-                            bv,
-                            std::mem::transmute(_mm512_set1_epi32(*qp2.add(kp))),
-                        );
-                    }
-                    if q_cnt > 3 {
-                        a3 = _mm512_dpbf16_ps(
-                            a3,
-                            bv,
-                            std::mem::transmute(_mm512_set1_epi32(*qp3.add(kp))),
-                        );
-                    }
-                }
-                let col = kt * 16;
-                _mm512_storeu_ps(scores_buf.as_mut_ptr().add(col), a0);
-                if q_cnt > 1 {
-                    _mm512_storeu_ps(scores_buf.as_mut_ptr().add(max_scores_stride + col), a1);
-                }
-                if q_cnt > 2 {
-                    _mm512_storeu_ps(scores_buf.as_mut_ptr().add(2 * max_scores_stride + col), a2);
-                }
-                if q_cnt > 3 {
-                    _mm512_storeu_ps(scores_buf.as_mut_ptr().add(3 * max_scores_stride + col), a3);
-                }
+    // 2) Branch-free Q_v @ P_h^T over overlapping relative-position tiles
+    let q_last = q0 + QB - 1;
+    let p_min = max_rel - q_last;
+    let p_max = max_rel + (t_len - 1) - q0;
+    let pt_start = p_min / 16;
+    let pt_end = p_max / 16 + 1;
+    let p_base = pt_start * 16;
+    let qv_base = qv_bf16.as_ptr() as *const i32;
+
+    for pt in pt_start..pt_end {
+        let b_ptr = p_head.add(pt * k_tile_stride) as *const __m512i;
+        let mut a = [_mm512_setzero_ps(); QB];
+        for kp in 0..64 {
+            let bv: __m512bh = std::mem::transmute(_mm512_loadu_si512(b_ptr.add(kp)));
+            for (r, acc) in a.iter_mut().enumerate() {
+                let pair = *qv_base.add(r * 64 + kp);
+                *acc = _mm512_dpbf16_ps(*acc, bv, std::mem::transmute(_mm512_set1_epi32(pair)));
             }
+        }
+        let col = (pt - pt_start) * 16;
+        for (r, &acc) in a.iter().enumerate() {
+            _mm512_storeu_ps(pos_buf.add(r * pos_stride + col), acc);
+        }
+    }
 
-            // 2) Q_v @ P_h^T over overlapping relative-position tiles
-            let q_last = q0 + q_cnt - 1;
-            let p_min = max_rel - q_last;
-            let p_max = max_rel + (t_len - 1) - q0;
-            let pt_start = p_min / 16;
-            let pt_end = p_max / 16 + 1;
-            let p_base = pt_start * 16;
+    // 3) Combine (S_qk + S_pos) * inv_sqrt_d and Softmax per query
+    for r in 0..QB {
+        let sp = scores_buf.add(r * max_scores_stride);
+        let p_off = (max_rel - (q0 + r)) - p_base;
+        let pp = pos_buf.add(r * pos_stride + p_off);
 
-            for pt in pt_start..pt_end {
-                let b_ptr = p_head.add(pt * k_tile_stride) as *const __m512i;
-                let mut a0 = _mm512_setzero_ps();
-                let mut a1 = _mm512_setzero_ps();
-                let mut a2 = _mm512_setzero_ps();
-                let mut a3 = _mm512_setzero_ps();
-                let qp0 = qv_bf16.as_ptr() as *const i32;
-                let qp1 = qv_bf16.as_ptr().add(128) as *const i32;
-                let qp2 = qv_bf16.as_ptr().add(256) as *const i32;
-                let qp3 = qv_bf16.as_ptr().add(384) as *const i32;
-                for kp in 0..64 {
-                    let bv: __m512bh = std::mem::transmute(_mm512_loadu_si512(b_ptr.add(kp)));
-                    a0 = _mm512_dpbf16_ps(
-                        a0,
-                        bv,
-                        std::mem::transmute(_mm512_set1_epi32(*qp0.add(kp))),
-                    );
-                    if q_cnt > 1 {
-                        a1 = _mm512_dpbf16_ps(
-                            a1,
-                            bv,
-                            std::mem::transmute(_mm512_set1_epi32(*qp1.add(kp))),
-                        );
-                    }
-                    if q_cnt > 2 {
-                        a2 = _mm512_dpbf16_ps(
-                            a2,
-                            bv,
-                            std::mem::transmute(_mm512_set1_epi32(*qp2.add(kp))),
-                        );
-                    }
-                    if q_cnt > 3 {
-                        a3 = _mm512_dpbf16_ps(
-                            a3,
-                            bv,
-                            std::mem::transmute(_mm512_set1_epi32(*qp3.add(kp))),
-                        );
-                    }
-                }
-                let col = (pt - pt_start) * 16;
-                _mm512_storeu_ps(pos_buf.as_mut_ptr().add(col), a0);
-                if q_cnt > 1 {
-                    _mm512_storeu_ps(pos_buf.as_mut_ptr().add(pos_stride + col), a1);
-                }
-                if q_cnt > 2 {
-                    _mm512_storeu_ps(pos_buf.as_mut_ptr().add(2 * pos_stride + col), a2);
-                }
-                if q_cnt > 3 {
-                    _mm512_storeu_ps(pos_buf.as_mut_ptr().add(3 * pos_stride + col), a3);
-                }
+        let mut vmax = _mm512_set1_ps(f32::NEG_INFINITY);
+        let mut k_i = 0usize;
+        while k_i + 16 <= t_len {
+            let s = _mm512_mul_ps(
+                _mm512_add_ps(_mm512_loadu_ps(sp.add(k_i)), _mm512_loadu_ps(pp.add(k_i))),
+                v_inv_sqrt,
+            );
+            _mm512_storeu_ps(sp.add(k_i), s);
+            vmax = _mm512_max_ps(vmax, s);
+            k_i += 16;
+        }
+        let mut max_s = _mm512_reduce_max_ps(vmax);
+        while k_i < t_len {
+            let s = (*sp.add(k_i) + *pp.add(k_i)) * inv_sqrt_d;
+            *sp.add(k_i) = s;
+            if s > max_s {
+                max_s = s;
             }
+            k_i += 1;
+        }
 
-            // 3) Combine (S_qk + S_pos) * inv_sqrt_d and Softmax per query
-            for r in 0..q_cnt {
-                let sp = scores_buf.as_mut_ptr().add(r * max_scores_stride);
-                let p_off = (max_rel - (q0 + r)) - p_base;
-                let pp = pos_buf.as_ptr().add(r * pos_stride + p_off);
+        let vmax_s = _mm512_set1_ps(max_s);
+        let mut vsum = _mm512_setzero_ps();
+        let mut e_i = 0usize;
+        while e_i + 16 <= t_len {
+            let e = exp_ps_avx512(_mm512_sub_ps(_mm512_loadu_ps(sp.add(e_i)), vmax_s));
+            _mm512_storeu_ps(sp.add(e_i), e);
+            vsum = _mm512_add_ps(vsum, e);
+            e_i += 16;
+        }
+        let mut sum_exp = _mm512_reduce_add_ps(vsum);
+        while e_i < t_len {
+            let e = (*sp.add(e_i) - max_s).exp();
+            *sp.add(e_i) = e;
+            sum_exp += e;
+            e_i += 1;
+        }
 
-                let mut vmax = _mm512_set1_ps(f32::NEG_INFINITY);
-                let mut k_i = 0usize;
-                while k_i + 16 <= t_len {
-                    let s = _mm512_mul_ps(
-                        _mm512_add_ps(_mm512_loadu_ps(sp.add(k_i)), _mm512_loadu_ps(pp.add(k_i))),
-                        v_inv_sqrt,
-                    );
-                    _mm512_storeu_ps(sp.add(k_i), s);
-                    vmax = _mm512_max_ps(vmax, s);
-                    k_i += 16;
-                }
-                let mut max_s = _mm512_reduce_max_ps(vmax);
-                while k_i < t_len {
-                    let s = (*sp.add(k_i) + *pp.add(k_i)) * inv_sqrt_d;
-                    *sp.add(k_i) = s;
-                    if s > max_s {
-                        max_s = s;
-                    }
-                    k_i += 1;
-                }
+        let inv_sum = 1.0f32 / sum_exp;
+        let vinv = _mm512_set1_ps(inv_sum);
+        let mut n_i = 0usize;
+        while n_i + 16 <= t_len {
+            _mm512_storeu_ps(
+                sp.add(n_i),
+                _mm512_mul_ps(_mm512_loadu_ps(sp.add(n_i)), vinv),
+            );
+            n_i += 16;
+        }
+        while n_i < t_len {
+            *sp.add(n_i) *= inv_sum;
+            n_i += 1;
+        }
+    }
 
-                let vmax_s = _mm512_set1_ps(max_s);
-                let mut vsum = _mm512_setzero_ps();
-                let mut e_i = 0usize;
-                while e_i + 16 <= t_len {
-                    let e = exp_ps_avx512(_mm512_sub_ps(_mm512_loadu_ps(sp.add(e_i)), vmax_s));
-                    _mm512_storeu_ps(sp.add(e_i), e);
-                    vsum = _mm512_add_ps(vsum, e);
-                    e_i += 16;
-                }
-                let mut sum_exp = _mm512_reduce_add_ps(vsum);
-                while e_i < t_len {
-                    let e = (*sp.add(e_i) - max_s).exp();
-                    *sp.add(e_i) = e;
-                    sum_exp += e;
-                    e_i += 1;
-                }
-
-                let inv_sum = 1.0f32 / sum_exp;
-                let vinv = _mm512_set1_ps(inv_sum);
-                let mut n_i = 0usize;
-                while n_i + 16 <= t_len {
-                    _mm512_storeu_ps(
-                        sp.add(n_i),
-                        _mm512_mul_ps(_mm512_loadu_ps(sp.add(n_i)), vinv),
-                    );
-                    n_i += 16;
-                }
-                while n_i < t_len {
-                    *sp.add(n_i) *= inv_sum;
-                    n_i += 1;
-                }
+    // 4) Branch-free Attn @ V_h: load each V_h[k] ONCE per half to feed all QB queries!
+    for half in 0..2 {
+        let c_off = half * 64;
+        let mut o = [[_mm512_setzero_ps(); 4]; QB];
+        for k_i in 0..t_len {
+            let vr = v_head.add(k_i * 128 + c_off);
+            let v0 = _mm512_loadu_ps(vr);
+            let v1 = _mm512_loadu_ps(vr.add(16));
+            let v2 = _mm512_loadu_ps(vr.add(32));
+            let v3 = _mm512_loadu_ps(vr.add(48));
+            for (r, out_r) in o.iter_mut().enumerate() {
+                let w = _mm512_set1_ps(*scores_buf.add(r * max_scores_stride + k_i));
+                out_r[0] = _mm512_fmadd_ps(w, v0, out_r[0]);
+                out_r[1] = _mm512_fmadd_ps(w, v1, out_r[1]);
+                out_r[2] = _mm512_fmadd_ps(w, v2, out_r[2]);
+                out_r[3] = _mm512_fmadd_ps(w, v3, out_r[3]);
             }
-
-            // 4) Attn @ V_h: load each V_h[k] ONCE into 8 ZMMs (two 64-dim halves) to feed q_cnt queries!
-            for half in 0..2 {
-                let c_off = half * 64;
-                let mut o0 = [_mm512_setzero_ps(); 4];
-                let mut o1 = [_mm512_setzero_ps(); 4];
-                let mut o2 = [_mm512_setzero_ps(); 4];
-                let mut o3 = [_mm512_setzero_ps(); 4];
-
-                let sp0 = scores_buf.as_ptr();
-                let sp1 = sp0.add(max_scores_stride);
-                let sp2 = sp0.add(2 * max_scores_stride);
-                let sp3 = sp0.add(3 * max_scores_stride);
-
-                for k_i in 0..t_len {
-                    let vr = v_head.add(k_i * 128 + c_off);
-                    let v0 = _mm512_loadu_ps(vr);
-                    let v1 = _mm512_loadu_ps(vr.add(16));
-                    let v2 = _mm512_loadu_ps(vr.add(32));
-                    let v3 = _mm512_loadu_ps(vr.add(48));
-
-                    let w0 = _mm512_set1_ps(*sp0.add(k_i));
-                    o0[0] = _mm512_fmadd_ps(w0, v0, o0[0]);
-                    o0[1] = _mm512_fmadd_ps(w0, v1, o0[1]);
-                    o0[2] = _mm512_fmadd_ps(w0, v2, o0[2]);
-                    o0[3] = _mm512_fmadd_ps(w0, v3, o0[3]);
-
-                    if q_cnt > 1 {
-                        let w1 = _mm512_set1_ps(*sp1.add(k_i));
-                        o1[0] = _mm512_fmadd_ps(w1, v0, o1[0]);
-                        o1[1] = _mm512_fmadd_ps(w1, v1, o1[1]);
-                        o1[2] = _mm512_fmadd_ps(w1, v2, o1[2]);
-                        o1[3] = _mm512_fmadd_ps(w1, v3, o1[3]);
-                    }
-                    if q_cnt > 2 {
-                        let w2 = _mm512_set1_ps(*sp2.add(k_i));
-                        o2[0] = _mm512_fmadd_ps(w2, v0, o2[0]);
-                        o2[1] = _mm512_fmadd_ps(w2, v1, o2[1]);
-                        o2[2] = _mm512_fmadd_ps(w2, v2, o2[2]);
-                        o2[3] = _mm512_fmadd_ps(w2, v3, o2[3]);
-                    }
-                    if q_cnt > 3 {
-                        let w3 = _mm512_set1_ps(*sp3.add(k_i));
-                        o3[0] = _mm512_fmadd_ps(w3, v0, o3[0]);
-                        o3[1] = _mm512_fmadd_ps(w3, v1, o3[1]);
-                        o3[2] = _mm512_fmadd_ps(w3, v2, o3[2]);
-                        o3[3] = _mm512_fmadd_ps(w3, v3, o3[3]);
-                    }
-                }
-
-                let dst0 = out_ptr.add(q0 * d_model + h_off + c_off);
-                for g in 0..4 {
-                    _mm512_storeu_ps(dst0.add(g * 16), o0[g]);
-                }
-                if q_cnt > 1 {
-                    let dst1 = out_ptr.add((q0 + 1) * d_model + h_off + c_off);
-                    for g in 0..4 {
-                        _mm512_storeu_ps(dst1.add(g * 16), o1[g]);
-                    }
-                }
-                if q_cnt > 2 {
-                    let dst2 = out_ptr.add((q0 + 2) * d_model + h_off + c_off);
-                    for g in 0..4 {
-                        _mm512_storeu_ps(dst2.add(g * 16), o2[g]);
-                    }
-                }
-                if q_cnt > 3 {
-                    let dst3 = out_ptr.add((q0 + 3) * d_model + h_off + c_off);
-                    for g in 0..4 {
-                        _mm512_storeu_ps(dst3.add(g * 16), o3[g]);
-                    }
-                }
-            }
-
-            q0 += q_cnt;
+        }
+        for (r, out_r) in o.iter().enumerate() {
+            let dst = out_ptr.add((q0 + r) * d_model + h_off + c_off);
+            _mm512_storeu_ps(dst, out_r[0]);
+            _mm512_storeu_ps(dst.add(16), out_r[1]);
+            _mm512_storeu_ps(dst.add(32), out_r[2]);
+            _mm512_storeu_ps(dst.add(48), out_r[3]);
         }
     }
 }

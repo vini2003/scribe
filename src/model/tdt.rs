@@ -8,7 +8,9 @@ use std::arch::x86_64::*;
 
 use anyhow::Result;
 
+use crate::arena::InferenceArena;
 use crate::kernels::gemm_vnni;
+use crate::kernels::ops::exp_ps_avx512;
 use crate::pool::CcdPool;
 use crate::weights::ZenWeights;
 
@@ -109,37 +111,31 @@ impl<'a> TdtDecoder<'a> {
 
     pub fn greedy_decode(
         &self,
-        enc_out: &[f32],
         t_enc: usize,
+        arena: &mut InferenceArena,
         vocab: &[String],
         pool: &CcdPool,
     ) -> DecodedOutput {
-        // 1) Precompute enc_proj[0..t_enc, 640] in ONE batched VNNI GEMM across all CCD cores!
-        let mut enc_i8 = vec![0i8; t_enc * D_MODEL];
-        let mut enc_sc = vec![0.0f32; t_enc];
-        let mut enc_rs = vec![0.0f32; t_enc];
-        gemm_vnni::quantize_rows_i8(
-            t_enc,
-            D_MODEL,
-            enc_out,
-            &mut enc_i8,
-            &mut enc_sc,
-            &mut enc_rs,
-            pool,
-        );
-        let mut enc_proj_all = vec![0.0f32; t_enc * PRED_H];
+        // 1) Precompute enc_proj[0..t_enc, 640] in ONE batched VNNI GEMM across all CCD cores,
+        // reusing pre-allocated arena buffers with zero heap allocations.
+        let enc_out = &arena.x[..t_enc * D_MODEL];
+        let enc_i8 = &mut arena.a_i8[..t_enc * D_MODEL];
+        let enc_sc = &mut arena.a_scale[..t_enc];
+        let enc_rs = &mut arena.a_row_sum[..t_enc];
+        gemm_vnni::quantize_rows_i8(t_enc, D_MODEL, enc_out, enc_i8, enc_sc, enc_rs, pool);
+        let enc_proj_all = &mut arena.y[..t_enc * PRED_H];
         gemm_vnni::gemm_vnni(
             t_enc,
             D_MODEL,
             PRED_H,
-            &enc_i8,
-            &enc_sc,
-            &enc_rs,
+            enc_i8,
+            enc_sc,
+            enc_rs,
             &self.joint_enc.packed,
             &self.joint_enc.scale,
             Some(self.joint_enc_b),
             None,
-            &mut enc_proj_all,
+            enc_proj_all,
             pool,
         );
 
@@ -307,6 +303,13 @@ fn lstm_step_vnni(
         );
     });
 
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx512f") {
+            unsafe { lstm_apply_gates_avx512(gates.as_ptr(), c.as_mut_ptr(), h.as_mut_ptr()) };
+            return;
+        }
+    }
     for j in 0..PRED_H {
         let i_g = 1.0f32 / (1.0f32 + (-gates[j]).exp());
         let o_g = 1.0f32 / (1.0f32 + (-gates[PRED_H + j]).exp());
@@ -315,6 +318,58 @@ fn lstm_step_vnni(
         let c_new = f_g * c[j] + i_g * c_g;
         c[j] = c_new;
         h[j] = o_g * c_new.tanh();
+    }
+}
+
+#[target_feature(enable = "avx512f")]
+unsafe fn lstm_apply_gates_avx512(gates: *const f32, c: *mut f32, h: *mut f32) {
+    let one = _mm512_set1_ps(1.0f32);
+    let two = _mm512_set1_ps(2.0f32);
+    let neg_one = _mm512_set1_ps(-1.0f32);
+    let neg_two = _mm512_set1_ps(-2.0f32);
+    let lo = _mm512_set1_ps(-20.0f32);
+    let hi = _mm512_set1_ps(20.0f32);
+
+    let mut j = 0usize;
+    while j < PRED_H {
+        let gi = _mm512_min_ps(_mm512_max_ps(_mm512_loadu_ps(gates.add(j)), lo), hi);
+        let go = _mm512_min_ps(
+            _mm512_max_ps(_mm512_loadu_ps(gates.add(PRED_H + j)), lo),
+            hi,
+        );
+        let gf = _mm512_min_ps(
+            _mm512_max_ps(_mm512_loadu_ps(gates.add(2 * PRED_H + j)), lo),
+            hi,
+        );
+        let gc = _mm512_loadu_ps(gates.add(3 * PRED_H + j));
+
+        let i_g = _mm512_div_ps(
+            one,
+            _mm512_add_ps(one, exp_ps_avx512(_mm512_mul_ps(gi, neg_one))),
+        );
+        let o_g = _mm512_div_ps(
+            one,
+            _mm512_add_ps(one, exp_ps_avx512(_mm512_mul_ps(go, neg_one))),
+        );
+        let f_g = _mm512_div_ps(
+            one,
+            _mm512_add_ps(one, exp_ps_avx512(_mm512_mul_ps(gf, neg_one))),
+        );
+
+        let gc2 = _mm512_min_ps(_mm512_max_ps(_mm512_mul_ps(gc, neg_two), lo), hi);
+        let sig_c = _mm512_div_ps(one, _mm512_add_ps(one, exp_ps_avx512(gc2)));
+        let c_g = _mm512_fmsub_ps(two, sig_c, one);
+
+        let c_old = _mm512_loadu_ps(c.add(j));
+        let c_new = _mm512_fmadd_ps(f_g, c_old, _mm512_mul_ps(i_g, c_g));
+        _mm512_storeu_ps(c.add(j), c_new);
+
+        let cn2 = _mm512_min_ps(_mm512_max_ps(_mm512_mul_ps(c_new, neg_two), lo), hi);
+        let sig_n = _mm512_div_ps(one, _mm512_add_ps(one, exp_ps_avx512(cn2)));
+        let th_c = _mm512_fmsub_ps(two, sig_n, one);
+        _mm512_storeu_ps(h.add(j), _mm512_mul_ps(o_g, th_c));
+
+        j += 16;
     }
 }
 
@@ -657,29 +712,45 @@ unsafe fn joint_out_vnni_tiles_argmax(
         }
 
         let off = nt * 64;
-        for (g, acc) in [a0, a1, a2, a3].into_iter().enumerate() {
-            let goff = off + g * 16;
-            let sc = _mm512_mul_ps(vx_scale, _mm512_loadu_ps(w_scale.add(goff)));
-            let f = _mm512_fmadd_ps(
-                _mm512_sub_ps(_mm512_cvtepi32_ps(acc), vx_rsum),
-                sc,
-                _mm512_loadu_ps(bias.add(goff)),
-            );
-            _mm512_storeu_ps(buf.as_mut_ptr().add(g * 16), f);
-        }
-
         if off + 64 <= VOCAB_SIZE {
-            for i in 0..64 {
-                let v = buf[i];
-                if v > best_tok_val {
-                    best_tok_val = v;
-                    best_tok_idx = off + i;
+            let mut v_best = _mm512_set1_ps(best_tok_val);
+            for (g, acc) in [a0, a1, a2, a3].into_iter().enumerate() {
+                let goff = off + g * 16;
+                let sc = _mm512_mul_ps(vx_scale, _mm512_loadu_ps(w_scale.add(goff)));
+                let f = _mm512_fmadd_ps(
+                    _mm512_sub_ps(_mm512_cvtepi32_ps(acc), vx_rsum),
+                    sc,
+                    _mm512_loadu_ps(bias.add(goff)),
+                );
+                let mask = _mm512_cmp_ps_mask::<_CMP_GT_OQ>(f, v_best);
+                if mask != 0 {
+                    _mm512_storeu_ps(buf.as_mut_ptr(), f);
+                    let mut m = mask;
+                    while m != 0 {
+                        let lane = m.trailing_zeros() as usize;
+                        let v = buf[lane];
+                        if v > best_tok_val {
+                            best_tok_val = v;
+                            best_tok_idx = goff + lane;
+                        }
+                        m &= m - 1;
+                    }
+                    v_best = _mm512_set1_ps(best_tok_val);
                 }
             }
         } else {
-            for i in 0..64 {
+            for (g, acc) in [a0, a1, a2, a3].into_iter().enumerate() {
+                let goff = off + g * 16;
+                let sc = _mm512_mul_ps(vx_scale, _mm512_loadu_ps(w_scale.add(goff)));
+                let f = _mm512_fmadd_ps(
+                    _mm512_sub_ps(_mm512_cvtepi32_ps(acc), vx_rsum),
+                    sc,
+                    _mm512_loadu_ps(bias.add(goff)),
+                );
+                _mm512_storeu_ps(buf.as_mut_ptr().add(g * 16), f);
+            }
+            for (i, &v) in buf.iter().enumerate() {
                 let idx = off + i;
-                let v = buf[i];
                 if idx < VOCAB_SIZE {
                     if v > best_tok_val {
                         best_tok_val = v;

@@ -76,22 +76,19 @@ impl MelExtractor {
         let t_frames = n / HOP_LENGTH + 1;
         let pad = N_FFT / 2; // 256
 
-        // Step 1: Pre-emphasis + Reflect padding into a single contiguous buffer of length `n + 512`.
-        let mut pre = vec![0.0f32; n];
-        pre[0] = samples[0];
-        for i in 1..n {
-            pre[i] = samples[i] - PREEMPH * samples[i - 1];
-        }
-
+        // Step 1: Pre-emphasis + Reflect padding directly into a single contiguous buffer of length `n + 512`.
         let mut padded = vec![0.0f32; n + 2 * pad];
+        padded[pad] = samples[0];
+        for i in 1..n {
+            padded[pad + i] = samples[i] - PREEMPH * samples[i - 1];
+        }
         for i in 0..pad {
             let src = reflect_idx(pad as isize - i as isize, n);
-            padded[i] = pre[src];
+            padded[i] = padded[pad + src];
         }
-        padded[pad..pad + n].copy_from_slice(&pre);
         for i in 0..pad {
             let src = reflect_idx((n as isize) - 2 - (i as isize), n);
-            padded[pad + n + i] = pre[src];
+            padded[pad + n + i] = padded[pad + src];
         }
 
         // Step 2: Frame STFT + power + Mel + Log in parallel across frames.
@@ -158,26 +155,42 @@ impl MelExtractor {
         if t_frames <= 1 {
             return (out, t_frames);
         }
-        let inv_n = 1.0f32 / (t_frames as f32);
-        let denom_var = (t_frames - 1) as f32;
+        let inv_n = 1.0f64 / (t_frames as f64);
+        let denom_var = (t_frames - 1) as f64;
+        let src_addr = log_mel_tm.as_ptr() as usize;
+        let dst_addr = out.as_mut_ptr() as usize;
 
-        for m in 0..N_MELS {
-            let mut sum = 0.0f64;
-            for t in 0..t_frames {
-                sum += log_mel_tm[t * N_MELS + m] as f64;
+        let norm_bins = |m0: usize, m1: usize| unsafe {
+            let src = src_addr as *const f32;
+            let dst_base = dst_addr as *mut f32;
+            for m in m0..m1 {
+                let mut sum = 0.0f64;
+                for t in 0..t_frames {
+                    sum += *src.add(t * N_MELS + m) as f64;
+                }
+                let mean = (sum * inv_n) as f32;
+                let mut sq_sum = 0.0f64;
+                for t in 0..t_frames {
+                    let d = (*src.add(t * N_MELS + m) - mean) as f64;
+                    sq_sum += d * d;
+                }
+                let std = ((sq_sum / denom_var).sqrt() as f32) + NORM_EPS;
+                let inv_std = 1.0f32 / std;
+                let dst = dst_base.add(m * t_frames);
+                for t in 0..t_frames {
+                    *dst.add(t) = (*src.add(t * N_MELS + m) - mean) * inv_std;
+                }
             }
-            let mean = (sum * inv_n as f64) as f32;
-            let mut sq_sum = 0.0f64;
-            for t in 0..t_frames {
-                let d = (log_mel_tm[t * N_MELS + m] - mean) as f64;
-                sq_sum += d * d;
+        };
+
+        if let Some(pool) = pool {
+            if t_frames >= 64 {
+                pool.parallel_for(N_MELS, |_, m0, m1| norm_bins(m0, m1));
+            } else {
+                norm_bins(0, N_MELS);
             }
-            let std = ((sq_sum / denom_var as f64).sqrt() as f32) + NORM_EPS;
-            let inv_std = 1.0f32 / std;
-            let dst = &mut out[m * t_frames..(m + 1) * t_frames];
-            for t in 0..t_frames {
-                dst[t] = (log_mel_tm[t * N_MELS + m] - mean) * inv_std;
-            }
+        } else {
+            norm_bins(0, N_MELS);
         }
 
         (out, t_frames)
@@ -321,6 +334,47 @@ pub fn decode_audio_bytes(bytes: &[u8], hint_ext: Option<&str>) -> Result<Vec<f3
     }
 }
 
+/// Converts raw little-endian signed 16-bit PCM bytes (`i16`) to normalized `f32` samples.
+pub fn pcm16le_to_f32(bytes: &[u8]) -> Vec<f32> {
+    let n = bytes.len() / 2;
+    let mut out = vec![0.0f32; n];
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx512f")
+            && is_x86_feature_detected!("avx512bw")
+            && is_x86_feature_detected!("avx512vl")
+        {
+            unsafe { pcm16le_to_f32_avx512(bytes.as_ptr(), out.as_mut_ptr(), n) };
+            return out;
+        }
+    }
+    let scale = 1.0f32 / 32768.0f32;
+    for (ch, dst) in bytes.as_chunks::<2>().0.iter().zip(out.iter_mut()) {
+        *dst = i16::from_le_bytes(*ch) as f32 * scale;
+    }
+    out
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+unsafe fn pcm16le_to_f32_avx512(src: *const u8, dst: *mut f32, n: usize) {
+    use std::arch::x86_64::*;
+    let scale = _mm512_set1_ps(1.0f32 / 32768.0f32);
+    let mut i = 0usize;
+    while i + 16 <= n {
+        let raw = _mm256_loadu_si256(src.add(i * 2) as *const __m256i);
+        let fv = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi16_epi32(raw)), scale);
+        _mm512_storeu_ps(dst.add(i), fv);
+        i += 16;
+    }
+    while i < n {
+        let b0 = *src.add(i * 2);
+        let b1 = *src.add(i * 2 + 1);
+        *dst.add(i) = i16::from_le_bytes([b0, b1]) as f32 * (1.0f32 / 32768.0f32);
+        i += 1;
+    }
+}
+
 fn try_fast_wav_s16(bytes: &[u8]) -> Option<Vec<f32>> {
     if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
         return None;
@@ -355,15 +409,12 @@ fn try_fast_wav_s16(bytes: &[u8]) -> Option<Vec<f32>> {
     }
     let data = data_slice?;
     let ch = channels as usize;
-    let n_frames = data.len() / (2 * ch);
-    let mut mono = Vec::with_capacity(n_frames);
     let scale = 1.0f32 / 32768.0f32;
-    if ch == 1 {
-        for chunk in data.as_chunks::<2>().0 {
-            let s = i16::from_le_bytes(*chunk) as f32;
-            mono.push(s * scale);
-        }
+    let mono = if ch == 1 {
+        pcm16le_to_f32(data)
     } else {
+        let n_frames = data.len() / (2 * ch);
+        let mut mono = Vec::with_capacity(n_frames);
         let inv_ch = scale / (ch as f32);
         for frame in data.chunks_exact(2 * ch) {
             let mut acc = 0.0f32;
@@ -372,7 +423,8 @@ fn try_fast_wav_s16(bytes: &[u8]) -> Option<Vec<f32>> {
             }
             mono.push(acc * inv_ch);
         }
-    }
+        mono
+    };
 
     if sample_rate == TARGET_SAMPLE_RATE {
         Some(mono)
