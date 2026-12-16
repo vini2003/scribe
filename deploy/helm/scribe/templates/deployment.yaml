@@ -1,0 +1,143 @@
+{{- $c := dict "root" . "component" "api" }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "scribe.fullname" . }}
+  labels:
+    {{- include "scribe.labels" $c | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "scribe.selectorLabels" $c | nindent 4 }}
+  ports:
+    - name: http
+      port: {{ .Values.api.port }}
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "scribe.fullname" . }}
+  labels:
+    {{- include "scribe.labels" $c | nindent 4 }}
+spec:
+  replicas: {{ .Values.api.replicas }}
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "scribe.selectorLabels" $c | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "scribe.selectorLabels" $c | nindent 8 }}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if and .Values.models.initDownload.enabled .Values.models.initDownload.url }}
+      initContainers:
+        - name: fetch-model
+          image: {{ .Values.models.initDownload.image | quote }}
+          securityContext:
+            {{- include "scribe.containerSecurity" . | nindent 12 }}
+          command:
+            - sh
+            - -eu
+            - -c
+            - |
+              target="/var/lib/scribe/models/{{ .Values.api.modelFile }}"
+              if [ -f "${target}" ]; then
+                echo "Model already present: ${target}"
+                exit 0
+              fi
+              tmp="${target}.tmp"
+              curl -fL --retry 3 "{{ .Values.models.initDownload.url }}" -o "${tmp}"
+              {{- if .Values.models.initDownload.sha256 }}
+              echo "{{ .Values.models.initDownload.sha256 }}  ${tmp}" | sha256sum -c -
+              {{- end }}
+              mv "${tmp}" "${target}"
+          volumeMounts:
+            - name: models
+              mountPath: /var/lib/scribe/models
+            - name: tmp
+              mountPath: /tmp
+      {{- end }}
+      containers:
+        - name: scribe
+          image: {{ include "scribe.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            {{- include "scribe.containerSecurity" . | nindent 12 }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.api.port }}
+              protocol: TCP
+          env:
+            - name: SCRIBE_LISTEN
+              value: {{ printf "0.0.0.0:%v" .Values.api.port | quote }}
+            - name: SCRIBE_CCD
+              value: {{ .Values.api.ccd | quote }}
+            - name: SCRIBE_MODEL
+              value: {{ printf "/var/lib/scribe/models/%s" .Values.api.modelFile | quote }}
+            - name: SCRIBE_MAX_BODY_MB
+              value: {{ .Values.api.maxBodyMb | quote }}
+            {{- if .Values.auth.existingSecret }}
+            - name: SCRIBE_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.auth.existingSecret }}
+                  key: {{ .Values.auth.apiKeyKey }}
+            {{- end }}
+          volumeMounts:
+            - name: models
+              mountPath: /var/lib/scribe/models
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+          startupProbe:
+            exec:
+              command:
+                - /usr/local/bin/scribe
+                - --healthcheck
+                - {{ printf "http://127.0.0.1:%v/healthz" .Values.api.port | quote }}
+            periodSeconds: 3
+            failureThreshold: 40
+          readinessProbe:
+            exec:
+              command:
+                - /usr/local/bin/scribe
+                - --healthcheck
+                - {{ printf "http://127.0.0.1:%v/healthz" .Values.api.port | quote }}
+            periodSeconds: 5
+            timeoutSeconds: 3
+          livenessProbe:
+            exec:
+              command:
+                - /usr/local/bin/scribe
+                - --healthcheck
+                - {{ printf "http://127.0.0.1:%v/healthz" .Values.api.port | quote }}
+            periodSeconds: 15
+            timeoutSeconds: 3
+          {{- with .Values.api.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+      volumes:
+        - name: models
+          persistentVolumeClaim:
+            claimName: {{ include "scribe.modelsPvcName" . }}
+        - name: tmp
+          emptyDir: {}

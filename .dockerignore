@@ -1,0 +1,8 @@
+.git/
+target/
+models/
+bench_audio/
+*.log
+*.zen
+*.onnx
+*.onnx.data

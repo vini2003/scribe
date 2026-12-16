@@ -1,0 +1,10 @@
+/target/
+models/
+bench_audio/
+*.zen
+*.onnx
+*.onnx.data
+*.log
+.env
+.env.*
+!.env.example

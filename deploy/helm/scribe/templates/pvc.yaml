@@ -1,0 +1,18 @@
+{{- if not .Values.models.existingClaim }}
+{{- $c := dict "root" . "component" "api" }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "scribe.modelsPvcName" . }}
+  labels:
+    {{- include "scribe.labels" $c | nindent 4 }}
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: {{ .Values.models.storageClass }}
+  resources:
+    requests:
+      storage: {{ .Values.models.size }}
+{{- end }}

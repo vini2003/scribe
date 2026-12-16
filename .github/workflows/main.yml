@@ -1,0 +1,113 @@
+name: Main
+
+# Push to main runs CI. When Cargo.toml and deploy/helm/scribe/Chart.yaml bump to an untagged
+# version, this also builds and publishes ghcr.io/vini2003/scribe:v<version> + GitHub release.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: main-${{ github.sha }}
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/vini2003/scribe
+
+jobs:
+  checks:
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+
+  version:
+    name: Release?
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      build: ${{ steps.version.outputs.tag != '' || github.event_name == 'workflow_dispatch' }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - id: version
+        name: Release the version unless it is tagged already
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n1)
+          tag="v${version}"
+          if [[ "${GITHUB_EVENT_NAME}" != "push" ]] || git ls-remote --exit-code --tags origin "refs/tags/${tag}" > /dev/null; then
+            echo "Still ${version}: checks only."
+            exit 0
+          fi
+          chart=deploy/helm/scribe/Chart.yaml
+          chart_version=$(sed -n 's/^version: *//p' "${chart}" | tr -d '"\r')
+          app=$(sed -n 's/^appVersion: *//p' "${chart}" | tr -d '"\r')
+          if [[ "${chart_version}" != "${version}" || "${app}" != "${tag}" ]]; then
+            echo "::error::Cargo.toml ${version}, ${chart} version ${chart_version} and appVersion ${app} must all name one version."
+            exit 1
+          fi
+          echo "Releasing ${tag}."
+          echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
+
+  image:
+    name: Build the image
+    needs: version
+    if: needs.version.outputs.build == 'true'
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          tags: ${{ env.IMAGE }}:build-${{ github.sha }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=registry,ref=${{ env.IMAGE }}:buildcache
+          cache-to: type=registry,ref=${{ env.IMAGE }}:buildcache,mode=max,image-manifest=true,oci-mediatypes=true
+
+  release:
+    name: Publish ${{ needs.version.outputs.tag }}
+    needs: [version, checks, image]
+    if: >-
+      !cancelled() && needs.version.outputs.tag != '' && needs.checks.result == 'success'
+      && needs.image.result == 'success'
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
+    permissions:
+      contents: write
+      packages: write
+    env:
+      TAG: ${{ needs.version.outputs.tag }}
+    steps:
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Tag the image
+        run: docker buildx imagetools create --tag "${IMAGE}:${TAG}" "${IMAGE}:build-${GITHUB_SHA}"
+      - name: Create the release and its tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          notes=$(printf '%s\n\n%s' \
+            "Image: \`${IMAGE}:${TAG}\`" \
+            "Deploy by pointing \`targetRevision\` in git-ops at \`${TAG}\`; the chart is \`deploy/helm/scribe\`.")
+          gh release create "${TAG}" -R "${GITHUB_REPOSITORY}" --target "${GITHUB_SHA}" --title "Scribe ${TAG#v}" --generate-notes --notes "${notes}"

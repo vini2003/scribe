@@ -1,0 +1,58 @@
+image:
+  repository: ghcr.io/vini2003/scribe
+  tag: ""
+  digest: ""
+  pullPolicy: IfNotPresent
+
+api:
+  replicas: 1
+  port: 8787
+  # "all" creates one worker pool per L3 CCD; set "0" or "1" to pin to one CCD.
+  ccd: "all"
+  modelFile: "parakeet-v3-int8.zen"
+  maxBodyMb: 256
+  resources:
+    requests:
+      cpu: "4"
+      memory: 2Gi
+    limits:
+      memory: 4Gi
+
+# Optional Bearer token for /v1/* routes (shared by Tuesday and Listen).
+# Leave existingSecret empty when NetworkPolicy isolates access inside the cluster.
+auth:
+  existingSecret: ""
+  apiKeyKey: "api-key"
+
+models:
+  storageClass: local-persistent
+  size: 5Gi
+  existingClaim: ""
+  # Optional init container to populate /var/lib/scribe/models/<modelFile> on first boot.
+  initDownload:
+    enabled: false
+    image: curlimages/curl:8.12.1
+    url: ""
+    sha256: ""
+
+# Cilium / Kubernetes NetworkPolicy restricting ingress to allowed caller namespaces.
+networkPolicy:
+  enabled: true
+  allowedNamespaces:
+    - tuesday
+    # - listen
+
+# Disabled by default; Scribe is internal-only for Tuesday and Listen.
+httpRoute:
+  enabled: false
+  hostname: scribe.krl.dev
+  gateway:
+    name: gateway
+    namespace: platform
+    sectionName: https-wildcard-krl-dev
+    podLabels:
+      gateway.networking.k8s.io/gateway-name: gateway
+
+# Set nodeSelector in git-ops to target Zen 5 / k0 nodes, e.g.:
+#   kubernetes.io/hostname: k0
+nodeSelector: {}
