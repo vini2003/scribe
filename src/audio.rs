@@ -106,7 +106,8 @@ impl MelExtractor {
             let mut scratch = vec![Complex32::new(0.0, 0.0); fft.get_inplace_scratch_len()];
             let mut pow = [0.0f32; 272];
 
-            for (local_t, dst_frame) in out_slice.chunks_exact_mut(N_MELS).enumerate() {
+            for (local_t, dst_frame) in out_slice.as_chunks_mut::<N_MELS>().0.iter_mut().enumerate()
+            {
                 let t = start_t + local_t;
                 let off = t * HOP_LENGTH;
                 for i in 0..N_FFT {
@@ -358,8 +359,8 @@ fn try_fast_wav_s16(bytes: &[u8]) -> Option<Vec<f32>> {
     let mut mono = Vec::with_capacity(n_frames);
     let scale = 1.0f32 / 32768.0f32;
     if ch == 1 {
-        for chunk in data.chunks_exact(2) {
-            let s = i16::from_le_bytes([chunk[0], chunk[1]]) as f32;
+        for chunk in data.as_chunks::<2>().0 {
+            let s = i16::from_le_bytes(*chunk) as f32;
             mono.push(s * scale);
         }
     } else {

@@ -353,8 +353,8 @@ async fn raw_transcribe(
     let payload = if hint == Some("pcm16") || ct.contains("audio/pcm") {
         let mut pcm = Vec::with_capacity(body.len() / 2);
         let scale = 1.0f32 / 32768.0f32;
-        for ch in body.chunks_exact(2) {
-            pcm.push(i16::from_le_bytes([ch[0], ch[1]]) as f32 * scale);
+        for ch in body.as_chunks::<2>().0 {
+            pcm.push(i16::from_le_bytes(*ch) as f32 * scale);
         }
         JobPayload::Pcm16k(pcm)
     } else {
@@ -385,8 +385,8 @@ async fn handle_ws(state: Arc<AppState>, socket: WebSocket) {
             Message::Binary(bin) => {
                 let mut energy = 0.0f32;
                 let n = bin.len() / 2;
-                for ch in bin.chunks_exact(2) {
-                    let s = i16::from_le_bytes([ch[0], ch[1]]) as f32 * scale;
+                for ch in bin.as_chunks::<2>().0 {
+                    let s = i16::from_le_bytes(*ch) as f32 * scale;
                     energy += s * s;
                     pcm_buf.push(s);
                 }
